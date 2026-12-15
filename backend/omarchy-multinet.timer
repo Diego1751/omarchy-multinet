@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic probe & ECMP rebalance for Omarchy Multi-Network
+
+[Timer]
+OnBootSec=10s
+OnUnitActiveSec=20s
+AccuracySec=2s
+Unit=omarchy-multinet.service
+
+[Install]
+WantedBy=timers.target

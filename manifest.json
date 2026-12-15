@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "id": "diego1751.multinet",
+  "name": "Multi-Network",
+  "version": "1.0.0",
+  "author": "diego1751",
+  "license": "MIT",
+  "description": "Live dual/multi-ISP status monitor and automatic ECMP + nftables low-latency routing controller for Ethernet and Wi-Fi.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Multi-Network",
+    "description": "Monitor all Ethernet and Wi-Fi uplinks, toggle ISP modes, and view automatic ECMP + UDP low-latency routing.",
+    "category": "Network",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "refreshIntervalSec": 3,
+      "showCompactLabel": true
+    },
+    "schema": [
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Status refresh interval (seconds)",
+        "min": 2,
+        "max": 60,
+        "step": 1,
+        "defaultValue": 3
+      },
+      {
+        "key": "showCompactLabel",
+        "type": "boolean",
+        "label": "Show active mode label in bar",
+        "defaultValue": true
+      }
+    ]
+  }
+}

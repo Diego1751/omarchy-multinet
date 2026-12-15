@@ -1,0 +1,10 @@
+#!/bin/bash
+iface="$1"
+action="$2"
+
+case "$action" in
+  up|down|dhcp4-change|dhcp6-change|connectivity-change)
+    [ "$iface" = "lo" ] && exit 0
+    /usr/local/bin/omarchy-multinet probe-and-apply >/dev/null 2>&1 || true
+    ;;
+esac

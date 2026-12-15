@@ -1,0 +1,11 @@
+[Unit]
+Description=Omarchy Multi-Network Policy Routing & Failover Probe
+After=network-online.target NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/omarchy-multinet probe-and-apply
+
+[Install]
+WantedBy=multi-user.target
