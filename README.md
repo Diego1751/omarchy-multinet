@@ -75,3 +75,13 @@ omarchy plugin remove diego1751.multinet
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Why This Plugin Exists & Measured Results
+
+### Problem & Solution
+- **Issue:** On multi-homed Linux setups with both Ethernet and Wi-Fi active, default route metrics and asymmetric return paths can send traffic over a higher-latency or lossy Wi-Fi link, or drop replies when two uplinks are active at once.
+- **Solution:** `diego1751.multinet` pairs a non-privileged top-bar widget with a root routing backend (`omarchy-multinet`) that sets per-interface policy tables (`1000 + ifindex`), source-IP rules (`ip rule from <src_ip>`), loose `rp_filter=2`, Layer-4 ECMP hashing (`fib_multipath_hash_policy=1`), and `nftables` (`inet omarchy_multinet`) `fwmark 0x64` pinning for non-LAN UDP and SSH traffic to the lowest-latency healthy link.
+
+### Measured Behavior & When It Helps vs. Hurts
+- **Helps:** Protects latency-sensitive UDP and SSH flows via `UDP-PIN` (`fwmark 0x64`) on the lowest-latency link (`enp6s0`), maintains automatic failover and parallel ECMP flow capacity, and exposes live latency/loss/weight telemetry plus quick mode or Wi-Fi switching from the Omarchy top bar.
+- **Watch-Out:** When a secondary Wi-Fi link has `0%` packet loss (below the `20%` `DEGRADED` cutoff) but higher round-trip time than Ethernet (for example, `38.22 ms` on `enp6s0` vs. `149.08 ms` on `wlp5s0` in a live probe run), weighted ECMP can still assign a small share (`weight 2` vs. `weight 7`) to the slower link. Use `google` mode (or pin the wired interface) when you want non-pinned TCP flows to avoid high-latency Wi-Fi completely.
