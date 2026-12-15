@@ -79,7 +79,7 @@ MIT — see [LICENSE](LICENSE).
 ## Why This Plugin Exists & Measured Results
 
 ### Problem & Solution
-- **Issue:** On multi-homed Linux setups with both Ethernet and Wi-Fi active, default route metrics and asymmetric return paths can send traffic over a higher-latency or lossy Wi-Fi link, or drop replies when two uplinks are active at once.
+- **Issue:** On multi-homed Linux setups with both Ethernet and Wi-Fi active, default route metrics and asymmetric return paths can send traffic over a higher-latency or lossy Wi-Fi link, drop replies when two uplinks are active at once, or block switching to another Wi-Fi network while Ethernet is plugged in.
 - **Solution:** `diego1751.multinet` pairs a non-privileged top-bar widget with a root routing backend (`omarchy-multinet`) that sets per-interface policy tables (`1000 + ifindex`), source-IP rules (`ip rule from <src_ip>`), loose `rp_filter=2`, Layer-4 ECMP hashing (`fib_multipath_hash_policy=1`), and `nftables` (`inet omarchy_multinet`) `fwmark 0x64` pinning for non-LAN UDP and SSH traffic to the lowest-latency healthy link.
 
 ### Measured Behavior & When It Helps vs. Hurts
