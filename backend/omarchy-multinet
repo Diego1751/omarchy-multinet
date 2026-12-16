@@ -20,6 +20,8 @@ MODE_FILE = STATE_DIR / "mode"
 RUN_DIR = Path("/run/omarchy-multinet")
 STATUS_FILE = RUN_DIR / "status.json"
 PROBES_FILE = RUN_DIR / "probes.json"
+HEALTH_STATE_FILE = RUN_DIR / "health_state.json"
+APPLIED_STATE_FILE = RUN_DIR / "applied_state.json"
 LOCK_FILE = RUN_DIR / "lock"
 
 MANAGED_METRIC = 50
@@ -29,11 +31,15 @@ RULE_PREF_SRC_BASE = 200
 TABLE_BASE = 1000
 NFT_TABLE = "omarchy_multinet"
 MAX_AUTO_LOSS_PCT = 20.0
+FAIL_THRESHOLD = 2
+RECOVER_THRESHOLD = 2
+MAX_ECMP_RTT_RATIO = 4.0
+MIN_ECMP_RTT_GAP_MS = 80.0
 
 PING_TARGETS = ("1.1.1.1", "8.8.8.8")
 
 
-def run_cmd(args: list[str], *, input_text: str | None = None, check: bool = False, timeout: int = 15) -> subprocess.CompletedProcess[str]:
+def run_cmd(args: list[str], *, input_text: str | None = None, check: bool = False, timeout: int = 10) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["LC_ALL"] = "C"
     proc = subprocess.run(
@@ -94,26 +100,31 @@ def write_mode(mode: str) -> None:
     MODE_FILE.write_text(mode + "\n", encoding="utf-8")
 
 
-def classify_isp(dev: str, dev_type: str, connection: str, gw4: str, ssid: str) -> tuple[str, str]:
-    text = f"{connection} {ssid}".lower()
-    if "spectrum" in text or gw4 == "192.168.1.1":
-        return "spectrum", "Spectrum"
-    if "wutang" in text or "google" in text or "fiber" in text or gw4 == "192.168.86.1":
-        return "google", "Google Fiber"
-    label = ssid or connection or dev
-    return "other", label
+def slug_link_key(label: str, dev: str, dev_type: str) -> str:
+    raw = re.sub(r"[^a-z0-9]+", "-", (label or dev or dev_type).lower()).strip("-")
+    return raw or dev
 
 
-def wifi_details(dev: str) -> dict[str, Any]:
-    proc = run_cmd(["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,RATE,FREQ", "device", "wifi", "list", "ifname", dev])
+def classify_link(dev: str, dev_type: str, connection: str, ssid: str) -> tuple[str, str]:
+    # Derive friendly display name and normalized key from connection/SSID/device metadata only
+    if dev_type == "wifi":
+        display = ssid or connection or f"Wi-Fi ({dev})"
+    else:
+        display = connection if (connection and connection != "Wired connection 1") else f"Ethernet ({dev})"
+    return slug_link_key(display, dev, dev_type), display
+
+
+def wifi_details(dev: str, fallback_ssid: str = "") -> dict[str, Any]:
+    # Fast path: avoid full wifi scan if fallback SSID is already known and only check active AP if needed
+    proc = run_cmd(["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,RATE,FREQ", "device", "wifi", "list", "ifname", dev], timeout=6)
     for line in proc.stdout.splitlines():
         parts = nm_split(line)
         if len(parts) >= 5 and parts[0] == "*":
             signal = int(parts[2]) if parts[2].isdigit() else None
             rate_m = re.search(r"(\d+(?:\.\d+)?)", parts[3])
             rate_mbps = float(rate_m.group(1)) if rate_m else None
-            return {"ssid": parts[1], "signal": signal, "rate_mbps": rate_mbps, "freq": parts[4]}
-    return {"ssid": "", "signal": None, "rate_mbps": None, "freq": ""}
+            return {"ssid": parts[1] or fallback_ssid, "signal": signal, "rate_mbps": rate_mbps, "freq": parts[4]}
+    return {"ssid": fallback_ssid, "signal": None, "rate_mbps": None, "freq": ""}
 
 
 def rx_tx_bytes(dev: str) -> tuple[int, int]:
@@ -122,7 +133,7 @@ def rx_tx_bytes(dev: str) -> tuple[int, int]:
     return (int(rx) if rx.isdigit() else 0, int(tx) if tx.isdigit() else 0)
 
 
-def discover_interfaces() -> list[dict[str, Any]]:
+def discover_interfaces(include_wifi_scan: bool = True) -> list[dict[str, Any]]:
     proc = run_cmd(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status"], check=True)
     interfaces: list[dict[str, Any]] = []
 
@@ -140,7 +151,6 @@ def discover_interfaces() -> list[dict[str, Any]]:
         ifindex = int(ifindex_raw) if ifindex_raw.isdigit() else 0
         table_id = TABLE_BASE + ifindex
 
-        # Collect IPv4 / IPv6 addresses from ip -j
         ipv4_cidr = ""
         ipv4_ip = ""
         ipv4_subnet = ""
@@ -179,13 +189,14 @@ def discover_interfaces() -> list[dict[str, Any]]:
                 except (ValueError, TypeError):
                     pass
 
-        # Gateways & DNS via nmcli device show
         gw4 = ""
         gw6 = ""
         dns4: list[str] = []
         dns6: list[str] = []
+        active_ssid = ""
         if state == "connected":
-            dshow = run_cmd(["nmcli", "-e", "no", "-t", "-f", "IP4.GATEWAY,IP6.GATEWAY,IP4.DNS,IP6.DNS", "device", "show", dev])
+            fields = "IP4.GATEWAY,IP6.GATEWAY,IP4.DNS,IP6.DNS,GENERAL.SSID" if dev_type == "wifi" else "IP4.GATEWAY,IP6.GATEWAY,IP4.DNS,IP6.DNS"
+            dshow = run_cmd(["nmcli", "-e", "no", "-t", "-f", fields, "device", "show", dev])
             for dline in dshow.stdout.splitlines():
                 if ":" not in dline:
                     continue
@@ -201,12 +212,23 @@ def discover_interfaces() -> list[dict[str, Any]]:
                     dns4.append(v)
                 elif k.startswith("IP6.DNS"):
                     dns6.append(v)
+                elif k == "GENERAL.SSID":
+                    active_ssid = v
 
-        winfo = wifi_details(dev) if (dev_type == "wifi" and state == "connected") else {"ssid": "", "signal": None, "rate_mbps": None, "freq": ""}
+        if dev_type == "wifi" and state == "connected":
+            winfo = wifi_details(dev, fallback_ssid=active_ssid) if include_wifi_scan else {
+                "ssid": active_ssid or conn,
+                "signal": None,
+                "rate_mbps": None,
+                "freq": "",
+            }
+        else:
+            winfo = {"ssid": "", "signal": None, "rate_mbps": None, "freq": ""}
+
         link_speed_raw = read_sysfs(dev, "speed") if dev_type == "ethernet" else ""
         link_mbps = int(link_speed_raw) if link_speed_raw.isdigit() and int(link_speed_raw) > 0 else winfo["rate_mbps"]
 
-        isp, isp_label = classify_isp(dev, dev_type, conn, gw4, winfo["ssid"])
+        isp, isp_label = classify_link(dev, dev_type, conn, winfo["ssid"])
         rx_b, tx_b = rx_tx_bytes(dev)
 
         interfaces.append({
@@ -239,7 +261,7 @@ def discover_interfaces() -> list[dict[str, Any]]:
 
 
 def ping_interface(dev: str, target: str) -> dict[str, Any]:
-    proc = run_cmd(["ping", "-I", dev, "-c", "3", "-W", "1", "-i", "0.2", target], timeout=6)
+    proc = run_cmd(["ping", "-I", dev, "-c", "2", "-W", "1", "-i", "0.2", target], timeout=4)
     loss_pct = 100.0
     avg_ms: float | None = None
     mdev_ms: float | None = None
@@ -261,7 +283,20 @@ def ping_interface(dev: str, target: str) -> dict[str, Any]:
     }
 
 
-def probe_one(iface: dict[str, Any]) -> dict[str, Any]:
+def load_health_streaks() -> dict[str, dict[str, Any]]:
+    try:
+        data = json.loads(HEALTH_STATE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def save_health_streaks(state: dict[str, dict[str, Any]]) -> None:
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    HEALTH_STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def probe_one(iface: dict[str, Any], prev_streak: dict[str, Any]) -> dict[str, Any]:
     dev = iface["device"]
     if not iface["connected"]:
         return {
@@ -273,6 +308,8 @@ def probe_one(iface: dict[str, Any]) -> dict[str, Any]:
             "mdev_ms": None,
             "gateway_ms": None,
             "score": 0.0,
+            "fail_streak": 0,
+            "pass_streak": 0,
             "checked_at": time.time(),
         }
 
@@ -280,15 +317,34 @@ def probe_one(iface: dict[str, Any]) -> dict[str, Any]:
     for target in PING_TARGETS:
         res = ping_interface(dev, target)
         best = res
-        if res["reachable"]:
+        if res["reachable"] and res["loss_pct"] == 0.0:
             break
-
-    gw_res = ping_interface(dev, iface["gw4"]) if iface["gw4"] else {"reachable": False, "avg_ms": None}
 
     reachable = bool(best and best["reachable"])
     loss_pct = best["loss_pct"] if best else 100.0
-    degraded = bool(reachable and loss_pct >= MAX_AUTO_LOSS_PCT)
-    healthy = bool(reachable and not degraded)
+    raw_ok = bool(reachable and loss_pct < MAX_AUTO_LOSS_PCT)
+
+    # Only probe gateway when external probe failed or showed packet loss, avoiding extra round-trips on healthy links
+    gw_res = ping_interface(dev, iface["gw4"]) if (iface["gw4"] and (not reachable or loss_pct > 0.0)) else {"avg_ms": None}
+
+    prev_healthy = bool(prev_streak.get("healthy", raw_ok))
+    fail_streak = int(prev_streak.get("fail_streak", 0))
+    pass_streak = int(prev_streak.get("pass_streak", 0))
+
+    if raw_ok:
+        pass_streak += 1
+        fail_streak = 0
+    else:
+        fail_streak += 1
+        pass_streak = 0
+
+    # Hysteresis prevents brief packet drops or jitter spikes from flapping active routes
+    if prev_healthy:
+        healthy = False if fail_streak >= FAIL_THRESHOLD else True
+    else:
+        healthy = True if pass_streak >= RECOVER_THRESHOLD else False
+
+    degraded = bool(reachable and not healthy)
     avg_ms = best["avg_ms"] if best else None
     mdev_ms = best["mdev_ms"] if best else None
 
@@ -310,21 +366,44 @@ def probe_one(iface: dict[str, Any]) -> dict[str, Any]:
         "mdev_ms": round(mdev_ms, 2) if mdev_ms is not None else None,
         "gateway_ms": round(gw_res["avg_ms"], 2) if gw_res.get("avg_ms") is not None else None,
         "score": round(score, 2),
+        "fail_streak": fail_streak,
+        "pass_streak": pass_streak,
         "checked_at": time.time(),
     }
 
 
 def probe_all(interfaces: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    prev_streaks = load_health_streaks()
     results: dict[str, dict[str, Any]] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(interfaces))) as pool:
-        fut_map = {pool.submit(probe_one, iface): iface["device"] for iface in interfaces}
+        fut_map = {pool.submit(probe_one, iface, prev_streaks.get(iface["device"], {})): iface["device"] for iface in interfaces}
         for fut, dev in fut_map.items():
             try:
                 results[dev] = fut.result()
             except Exception:
-                results[dev] = {"healthy": False, "reachable": False, "degraded": False, "loss_pct": 100.0, "avg_ms": None, "mdev_ms": None, "gateway_ms": None, "score": 0.0, "checked_at": time.time()}
+                results[dev] = {
+                    "healthy": False,
+                    "reachable": False,
+                    "degraded": False,
+                    "loss_pct": 100.0,
+                    "avg_ms": None,
+                    "mdev_ms": None,
+                    "gateway_ms": None,
+                    "score": 0.0,
+                    "fail_streak": 0,
+                    "pass_streak": 0,
+                    "checked_at": time.time(),
+                }
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     PROBES_FILE.write_text(json.dumps(results, indent=2), encoding="utf-8")
+    save_health_streaks({
+        dev: {
+            "healthy": r["healthy"],
+            "fail_streak": r["fail_streak"],
+            "pass_streak": r["pass_streak"],
+        }
+        for dev, r in results.items()
+    })
     return results
 
 
@@ -338,6 +417,24 @@ def load_cached_probes(interfaces: list[dict[str, Any]]) -> dict[str, dict[str, 
     return probe_all(interfaces)
 
 
+def select_ecmp_candidates(selected_sorted: list[dict[str, Any]], probes: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    if len(selected_sorted) <= 1:
+        return selected_sorted
+    best_rtt = probes.get(selected_sorted[0]["device"], {}).get("avg_ms")
+    if best_rtt is None:
+        return selected_sorted
+    # Keep high-RTT secondary links out of ECMP when they are much slower than the best link
+    filtered = [selected_sorted[0]]
+    for iface in selected_sorted[1:]:
+        rtt = probes.get(iface["device"], {}).get("avg_ms")
+        if rtt is None:
+            continue
+        if rtt > best_rtt * MAX_ECMP_RTT_RATIO and (rtt - float(best_rtt)) > MIN_ECMP_RTT_GAP_MS:
+            continue
+        filtered.append(iface)
+    return filtered
+
+
 def compute_ecmp_weights(active_ifaces: list[dict[str, Any]], probes: dict[str, dict[str, Any]]) -> dict[str, int]:
     healthy = [(i, probes.get(i["device"], {})) for i in active_ifaces if probes.get(i["device"], {}).get("healthy")]
     if not healthy:
@@ -349,7 +446,6 @@ def compute_ecmp_weights(active_ifaces: list[dict[str, Any]], probes: dict[str, 
     min_score = min(scores.values())
     weights: dict[str, int] = {}
     for dev, sc in scores.items():
-        # Scale weights cleanly into 1..12 so ECMP proportions mirror quality without extreme skew
         w = max(1, min(12, round((sc / min_score) * 2)))
         weights[dev] = w
     return weights
@@ -401,7 +497,6 @@ def apply_nftables(enabled: bool, lowlat_iface: dict[str, Any] | None) -> None:
         ip6_set = ", ".join(ip6_addrs)
         nat_rules += f'    meta mark {hex(FWMARK_LOWLAT)} oifname "{dev}" ip6 saddr != {{ {ip6_set} }} counter masquerade\n'
 
-    # Only mark IPv6 packets if low-latency interface also has a global IPv6 address
     udp_mark_v4 = f"    meta nfproto ipv4 meta l4proto udp meta mark set {hex(FWMARK_LOWLAT)}\n"
     tcp_mark_v4 = f"    meta nfproto ipv4 tcp dport 22 meta mark set {hex(FWMARK_LOWLAT)}\n"
     udp_mark_v6 = f"    meta nfproto ipv6 meta l4proto udp meta mark set {hex(FWMARK_LOWLAT)}\n" if ip6 else ""
@@ -437,21 +532,28 @@ def select_target_interfaces(mode: str, connected: list[dict[str, Any]], probes:
     if not connected:
         return [], "none"
 
-    if mode == "google":
-        matches = [i for i in connected if i["isp"] == "google"]
-        if matches:
-            return matches, "google"
-    elif mode == "spectrum":
-        matches = [i for i in connected if i["isp"] == "spectrum"]
-        if matches:
-            return matches, "spectrum"
+    if mode == "link1":
+        eth = [i for i in connected if i["type"] == "ethernet"]
+        if eth:
+            return eth, "link1"
+    elif mode == "link2":
+        wifi = [i for i in connected if i["type"] == "wifi"]
+        if wifi:
+            return wifi, "link2"
     elif mode.startswith("iface:") or mode.startswith("iface-"):
         target_dev = mode.split(":", 1)[1] if ":" in mode else mode.split("-", 1)[1]
         matches = [i for i in connected if i["device"] == target_dev]
         if matches:
             return matches, mode
+    elif mode.startswith("net:"):
+        target_net = mode.split(":", 1)[1].strip().lower()
+        matches = [
+            i for i in connected
+            if target_net and (target_net in i["isp"].lower() or target_net in i["isp_label"].lower() or target_net in i["ssid"].lower() or target_net in i["connection"].lower())
+        ]
+        if matches:
+            return matches, mode
 
-    # Default / auto (or fallback if requested single ISP is currently unavailable)
     healthy = [i for i in connected if probes.get(i["device"], {}).get("healthy")]
     if healthy:
         return healthy, ("auto" if mode == "auto" else f"fallback:{mode}")
@@ -494,78 +596,126 @@ def current_default_route_info() -> dict[str, Any]:
     return {"primary_dev": primary_dev, "nexthops": ecmp_nexthops}
 
 
+def _desired_fingerprint(
+    connected: list[dict[str, Any]],
+    effective_mode: str,
+    ecmp_targets: list[dict[str, Any]],
+    weights: dict[str, int],
+    lowlat_dev: str,
+    udp_pin: bool,
+) -> dict[str, Any]:
+    return {
+        "effective_mode": effective_mode,
+        "udp_pin": udp_pin,
+        "lowlat_dev": lowlat_dev,
+        "weights": weights,
+        "ecmp_devs": [i["device"] for i in ecmp_targets],
+        "links": [
+            {
+                "dev": i["device"],
+                "ip4": i["ip4"],
+                "subnet4": i["subnet4"],
+                "gw4": i["gw4"],
+                "gw6": i["gw6"],
+                "ip6": i["ip6_addrs"],
+            }
+            for i in sorted(connected, key=lambda x: x["device"])
+        ],
+    }
+
+
 def apply_routing(refresh_probes: bool = True) -> dict[str, Any]:
     mode = read_mode()
-    interfaces = discover_interfaces()
+    interfaces = discover_interfaces(include_wifi_scan=refresh_probes)
     connected = [i for i in interfaces if i["connected"]]
     probes = probe_all(interfaces) if refresh_probes else load_cached_probes(interfaces)
-
-    sync_per_interface_tables(interfaces)
-    clear_managed_rules()
-
-    # Source-based policy rules for every connected interface (IPv4 + IPv6)
-    pref = RULE_PREF_SRC_BASE
-    for iface in connected:
-        tid = str(iface["table_id"])
-        if iface["ip4"]:
-            run_cmd(["ip", "-4", "rule", "add", "pref", str(pref), "from", iface["ip4"], "lookup", tid])
-            pref += 1
-        for ip6 in iface["ip6_addrs"]:
-            run_cmd(["ip", "-6", "rule", "add", "pref", str(pref), "from", ip6, "lookup", tid])
-            pref += 1
-
-    # Remove previous managed default routes cleanly
-    run_cmd(["ip", "-4", "route", "del", "default", "metric", str(MANAGED_METRIC)])
-    run_cmd(["ip", "-6", "route", "del", "default", "metric", str(MANAGED_METRIC)])
 
     selected, effective_mode = select_target_interfaces(mode, connected, probes)
     weights: dict[str, int] = {}
     lowlat_iface: dict[str, Any] | None = None
+    ecmp_targets: list[dict[str, Any]] = []
+    udp_pin_active = False
 
     if selected:
-        # Sort selected by highest quality score (lowest latency & highest reliability)
         selected_sorted = sorted(
             selected,
             key=lambda i: float(probes.get(i["device"], {}).get("score") or 0.0),
             reverse=True,
         )
         lowlat_iface = selected_sorted[0]
+        ecmp_candidates = select_ecmp_candidates(selected_sorted, probes)
 
-        if effective_mode == "auto" and len(selected_sorted) > 1:
-            weights = compute_ecmp_weights(selected_sorted, probes)
-            # Ensure even if probes all returned unhealthy fallback, we still build valid weights
+        if effective_mode == "auto" and len(ecmp_candidates) > 1:
+            ecmp_targets = ecmp_candidates
+            weights = compute_ecmp_weights(ecmp_targets, probes)
             if not weights:
-                weights = {i["device"]: 1 for i in selected_sorted}
+                weights = {i["device"]: 1 for i in ecmp_targets}
+            udp_pin_active = True
+        else:
+            primary = selected_sorted[0]
+            ecmp_targets = [primary]
+            weights = {primary["device"]: 1}
+            udp_pin_active = False
 
+    fp = _desired_fingerprint(
+        connected,
+        effective_mode,
+        ecmp_targets,
+        weights,
+        lowlat_iface["device"] if lowlat_iface else "",
+        udp_pin_active,
+    )
+    prev_fp: dict[str, Any] | None = None
+    try:
+        prev_fp = json.loads(APPLIED_STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        prev_fp = None
+
+    if fp != prev_fp:
+        sync_per_interface_tables(interfaces)
+        clear_managed_rules()
+        run_cmd(["ip", "-4", "route", "del", "default", "metric", str(MANAGED_METRIC)])
+        run_cmd(["ip", "-6", "route", "del", "default", "metric", str(MANAGED_METRIC)])
+
+        pref = RULE_PREF_SRC_BASE
+        for iface in connected:
+            tid = str(iface["table_id"])
+            if iface["ip4"]:
+                run_cmd(["ip", "-4", "rule", "add", "pref", str(pref), "from", iface["ip4"], "lookup", tid])
+                pref += 1
+            for ip6 in iface["ip6_addrs"]:
+                run_cmd(["ip", "-6", "rule", "add", "pref", str(pref), "from", ip6, "lookup", tid])
+                pref += 1
+
+        if selected and udp_pin_active and lowlat_iface:
             cmd4 = ["ip", "-4", "route", "replace", "default", "proto", "static", "metric", str(MANAGED_METRIC)]
-            for iface in selected_sorted:
+            for iface in ecmp_targets:
                 w = weights.get(iface["device"], 1)
                 cmd4 += ["nexthop", "via", iface["gw4"], "dev", iface["device"], "weight", str(w)]
             run_cmd(cmd4, check=True)
 
-            # IPv6 default route points to lowest-latency IPv6-capable selected interface
-            v6_candidates = [i for i in selected_sorted if i["gw6"]]
+            v6_candidates = [i for i in ecmp_targets if i["gw6"]]
             if v6_candidates:
                 v6_best = v6_candidates[0]
                 run_cmd(["ip", "-6", "route", "replace", "default", "via", v6_best["gw6"], "dev", v6_best["device"], "proto", "static", "metric", str(MANAGED_METRIC)])
 
-            # fwmark policy rule + nftables pinning for latency-sensitive UDP / SSH
             run_cmd(["ip", "-4", "rule", "add", "pref", str(RULE_PREF_FWMARK), "fwmark", hex(FWMARK_LOWLAT), "lookup", str(lowlat_iface["table_id"])])
             if lowlat_iface["gw6"] and lowlat_iface["ip6_addrs"]:
                 run_cmd(["ip", "-6", "rule", "add", "pref", str(RULE_PREF_FWMARK), "fwmark", hex(FWMARK_LOWLAT), "lookup", str(lowlat_iface["table_id"])])
             apply_nftables(True, lowlat_iface)
-            set_resolvectl_defaults(interfaces, {i["device"] for i in selected_sorted})
-        else:
-            # Single active or pinned single-ISP mode
-            primary = selected_sorted[0]
-            weights = {primary["device"]: 1}
+            set_resolvectl_defaults(interfaces, {i["device"] for i in ecmp_targets})
+        elif selected:
+            primary = ecmp_targets[0]
             run_cmd(["ip", "-4", "route", "replace", "default", "via", primary["gw4"], "dev", primary["device"], "src", primary["ip4"], "proto", "static", "metric", str(MANAGED_METRIC)], check=True)
             if primary["gw6"]:
                 run_cmd(["ip", "-6", "route", "replace", "default", "via", primary["gw6"], "dev", primary["device"], "proto", "static", "metric", str(MANAGED_METRIC)])
             apply_nftables(False, None)
             set_resolvectl_defaults(interfaces, {primary["device"]})
-    else:
-        apply_nftables(False, None)
+        else:
+            apply_nftables(False, None)
+
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        APPLIED_STATE_FILE.write_text(json.dumps(fp, indent=2), encoding="utf-8")
 
     route_info = current_default_route_info()
     total_w = sum(weights.values()) or 1
@@ -588,7 +738,7 @@ def apply_routing(refresh_probes: bool = True) -> dict[str, Any]:
             "score": p.get("score", 0.0),
             "weight": w,
             "share_pct": share_pct,
-            "is_lowlat_pin": bool(lowlat_iface and lowlat_iface["device"] == dev and effective_mode == "auto" and len(selected) > 1),
+            "is_lowlat_pin": bool(udp_pin_active and lowlat_iface and lowlat_iface["device"] == dev),
             "in_default_route": w > 0,
         })
 
@@ -598,7 +748,7 @@ def apply_routing(refresh_probes: bool = True) -> dict[str, Any]:
         "effective_mode": effective_mode,
         "lowlat_device": lowlat_iface["device"] if lowlat_iface else "",
         "lowlat_isp": lowlat_iface["isp_label"] if lowlat_iface else "",
-        "nft_udp_pin_active": bool(effective_mode == "auto" and len(selected) > 1 and lowlat_iface),
+        "nft_udp_pin_active": udp_pin_active,
         "primary_route_dev": route_info["primary_dev"],
         "nexthops": route_info["nexthops"],
         "interfaces": iface_rows,
@@ -612,20 +762,21 @@ def apply_routing(refresh_probes: bool = True) -> dict[str, Any]:
 
 
 def ensure_wifi_profile_for_mode(mode: str) -> None:
-    if mode not in ("spectrum", "google"):
+    if not mode.startswith("net:"):
         return
-    interfaces = discover_interfaces()
-    # If the target ISP already has a connected interface, keep current Wi-Fi as-is
-    if any(i["connected"] and i["isp"] == mode for i in interfaces):
+    target_name = mode.split(":", 1)[1].strip().lower()
+    if not target_name:
+        return
+    interfaces = discover_interfaces(include_wifi_scan=False)
+    if any(i["connected"] and (target_name in i["ssid"].lower() or target_name in i["connection"].lower()) for i in interfaces):
         return
     wifi_devs = [i["device"] for i in interfaces if i["type"] == "wifi"]
     if not wifi_devs:
         return
-    keywords = ("spectrum",) if mode == "spectrum" else ("wutang", "google", "fiber")
     prof_proc = run_cmd(["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show"])
     for line in prof_proc.stdout.splitlines():
         parts = nm_split(line)
-        if len(parts) >= 2 and parts[1] == "802-11-wireless" and any(k in parts[0].lower() for k in keywords):
+        if len(parts) >= 2 and parts[1] == "802-11-wireless" and target_name in parts[0].lower():
             run_cmd(["nmcli", "connection", "up", parts[0], "ifname", wifi_devs[0]], timeout=20)
             break
 
@@ -635,13 +786,18 @@ def teardown() -> None:
     clear_managed_rules()
     run_cmd(["ip", "-4", "route", "del", "default", "metric", str(MANAGED_METRIC)])
     run_cmd(["ip", "-6", "route", "del", "default", "metric", str(MANAGED_METRIC)])
-    for iface in discover_interfaces():
+    for iface in discover_interfaces(include_wifi_scan=False):
         tid = str(iface["table_id"])
         run_cmd(["ip", "-4", "route", "flush", "table", tid])
         run_cmd(["ip", "-6", "route", "flush", "table", tid])
         if iface["connected"]:
             run_cmd(["resolvectl", "default-route", iface["device"], "yes"])
     run_cmd(["resolvectl", "flush-caches"])
+    for p in (STATUS_FILE, PROBES_FILE, HEALTH_STATE_FILE, APPLIED_STATE_FILE):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def print_human_status(st: dict[str, Any]) -> None:
@@ -655,7 +811,7 @@ def print_human_status(st: dict[str, Any]) -> None:
         detail = iface["ssid"] or iface["connection"] or "--"
         pin = " [UDP-PIN]" if iface["is_lowlat_pin"] else ""
         print(
-            f"- {iface['device']:12s} {iface['type']:8s} {iface['isp_label']:14s} "
+            f"- {iface['device']:12s} {iface['type']:8s} {iface['isp_label']:18s} "
             f"{health:8s} lat={lat:8s} loss={iface['loss_pct']:.0f}% "
             f"weight={iface['weight']} ({iface['share_pct']}%) ip={iface['ip4'] or '--'}{pin} ({detail})"
         )
@@ -663,7 +819,7 @@ def print_human_status(st: dict[str, Any]) -> None:
 
 def main(argv: list[str]) -> int:
     if len(argv) < 1 or argv[0] in ("-h", "--help"):
-        print("Usage: omarchy-multinet <status [--json] | probe-and-apply | apply | refresh | set-mode <auto|google|spectrum|iface:DEV> | teardown>")
+        print("Usage: omarchy-multinet <status [--json] | probe-and-apply | apply | refresh | set-mode <auto|link1|link2|iface:DEV|net:NAME> | teardown>")
         return 0
 
     cmd = argv[0]
@@ -705,10 +861,10 @@ def main(argv: list[str]) -> int:
 
         if cmd == "set-mode":
             if len(rest) < 1:
-                print("Usage: omarchy-multinet set-mode <auto|google|spectrum|iface:DEV>", file=sys.stderr)
+                print("Usage: omarchy-multinet set-mode <auto|link1|link2|iface:DEV|net:NAME>", file=sys.stderr)
                 return 2
             mode = rest[0].strip()
-            if mode not in ("auto", "google", "spectrum") and not re.fullmatch(r"iface[:\-][A-Za-z0-9_.:-]+", mode):
+            if mode not in ("auto", "link1", "link2") and not re.fullmatch(r"(?:iface[:\-]|net:)[A-Za-z0-9_.:-]+", mode):
                 print(f"Invalid mode: {mode}", file=sys.stderr)
                 return 2
             write_mode(mode)

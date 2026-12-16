@@ -282,20 +282,20 @@ BarWidget {
 
           Button {
             Layout.fillWidth: true
-            text: strings.t("mode.google")
-            selected: root.currentMode === "google"
+            text: strings.t("mode.link1")
+            selected: root.currentMode === "link1"
             bordered: true
             foreground: root.popupText
-            onClicked: root.setMode("google")
+            onClicked: root.setMode("link1")
           }
 
           Button {
             Layout.fillWidth: true
-            text: strings.t("mode.spectrum")
-            selected: root.currentMode === "spectrum"
+            text: strings.t("mode.link2")
+            selected: root.currentMode === "link2"
             bordered: true
             foreground: root.popupText
-            onClicked: root.setMode("spectrum")
+            onClicked: root.setMode("link2")
           }
         }
       }

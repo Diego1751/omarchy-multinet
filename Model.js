@@ -69,10 +69,13 @@ function modeShortTag(status, strings) {
   }
   if (connectedCount === 0) return strings.t("bar.offline")
   var mode = String(status.mode || "auto")
-  if (mode === "google") return strings.t("bar.google")
-  if (mode === "spectrum") return strings.t("bar.spectrum")
+  if (mode === "link1") return strings.t("bar.link1")
+  if (mode === "link2") return strings.t("bar.link2")
   if (mode.indexOf("iface-") === 0 || mode.indexOf("iface:") === 0) {
     return safePlainText(mode.slice(6)).toUpperCase()
+  }
+  if (mode.indexOf("net:") === 0) {
+    return safePlainText(mode.slice(4)).toUpperCase().slice(0, 8)
   }
   return strings.t("bar.auto")
 }
@@ -96,10 +99,13 @@ function modeTitle(status, strings) {
   if (!status) return strings.t("subtitle.offline")
   var mode = String(status.mode || "auto")
   if (mode === "auto") return strings.t("subtitle.auto")
-  if (mode === "google") return strings.t("subtitle.google")
-  if (mode === "spectrum") return strings.t("subtitle.spectrum")
+  if (mode === "link1") return strings.t("subtitle.link1")
+  if (mode === "link2") return strings.t("subtitle.link2")
   if (mode.indexOf("iface-") === 0 || mode.indexOf("iface:") === 0) {
     return strings.t("subtitle.custom") + " (" + safePlainText(mode.slice(6)) + ")"
+  }
+  if (mode.indexOf("net:") === 0) {
+    return safePlainText(mode.slice(4))
   }
   return safePlainText(mode)
 }

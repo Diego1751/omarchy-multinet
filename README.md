@@ -12,8 +12,8 @@ An Omarchy shell bar widget and native Linux policy-routing backend that monitor
   - Pins latency-sensitive non-LAN UDP flows (voice, video, gaming, QUIC) and SSH to the lowest-latency healthy interface using `nftables` (`table inet omarchy_multinet`) + `fwmark 0x64` + `postrouting masquerade`.
   - Automatically drops failed links from ECMP and shifts traffic/DNS (`systemd-resolved`) to healthy interfaces every 20 seconds and on NetworkManager link events.
 - **Omarchy Top Bar Widget (`diego1751.multinet`):**
-  - Displays live status icons for Ethernet + Wi-Fi interfaces and current routing mode (`AUTO`, `FIBER`, `SPEC`, or pinned device).
-  - Shows a popup card with the active default route, UDP low-latency pin target, per-interface latency/loss/ECMP share, one-click toggles between `Auto Combo`, `Google Fiber`, `Spectrum`, or pinning any specific interface, plus a `WI-FI NETWORKS` switcher to connect or switch saved Wi-Fi SSIDs while Ethernet stays connected.
+  - Displays live status icons for Ethernet + Wi-Fi interfaces and current routing mode (`AUTO`, `ETH`, `WIFI`, or pinned device).
+  - Shows a popup card with the active default route, UDP low-latency pin target, per-interface latency/loss/ECMP share, one-click toggles between `Auto Combo`, `Ethernet`, `Wi-Fi`, or pinning any specific interface, plus a `WI-FI NETWORKS` switcher to connect or switch saved Wi-Fi SSIDs while Ethernet stays connected.
   - Non-privileged QML widget: reads `/run/omarchy-multinet/status.json` and uses a narrowly scoped `sudoers.d` rule for mode switches.
 
 ## Repository Layout
@@ -60,9 +60,9 @@ What `install-backend.sh` installs:
 omarchy-multinet status
 omarchy-multinet status --json
 sudo omarchy-multinet set-mode auto
-sudo omarchy-multinet set-mode google
-sudo omarchy-multinet set-mode spectrum
-sudo omarchy-multinet set-mode iface-enp6s0
+sudo omarchy-multinet set-mode link1
+sudo omarchy-multinet set-mode link2
+sudo omarchy-multinet set-mode iface-eth0
 ```
 
 ## Uninstall / Revert
@@ -83,5 +83,5 @@ MIT — see [LICENSE](LICENSE).
 - **Solution:** `diego1751.multinet` pairs a non-privileged top-bar widget with a root routing backend (`omarchy-multinet`) that sets per-interface policy tables (`1000 + ifindex`), source-IP rules (`ip rule from <src_ip>`), loose `rp_filter=2`, Layer-4 ECMP hashing (`fib_multipath_hash_policy=1`), and `nftables` (`inet omarchy_multinet`) `fwmark 0x64` pinning for non-LAN UDP and SSH traffic to the lowest-latency healthy link.
 
 ### Measured Behavior & When It Helps vs. Hurts
-- **Helps:** Protects latency-sensitive UDP and SSH flows via `UDP-PIN` (`fwmark 0x64`) on the lowest-latency link (`enp6s0`), maintains automatic failover and parallel ECMP flow capacity, and exposes live latency/loss/weight telemetry plus quick mode or Wi-Fi switching from the Omarchy top bar.
-- **Watch-Out:** When a secondary Wi-Fi link has `0%` packet loss (below the `20%` `DEGRADED` cutoff) but higher round-trip time than Ethernet (for example, `38.22 ms` on `enp6s0` vs. `149.08 ms` on `wlp5s0` in a live probe run), weighted ECMP can still assign a small share (`weight 2` vs. `weight 7`) to the slower link. Use `google` mode (or pin the wired interface) when you want non-pinned TCP flows to avoid high-latency Wi-Fi completely.
+- **Helps:** Protects latency-sensitive UDP and SSH flows via `UDP-PIN` (`fwmark 0x64`) on the lowest-latency healthy link, maintains automatic failover and parallel ECMP flow capacity, and exposes live latency/loss/weight telemetry plus quick mode or Wi-Fi switching from the Omarchy top bar.
+- **Watch-Out:** When a secondary Wi-Fi link has `0%` packet loss (below the `20%` `DEGRADED` cutoff) but higher round-trip time than Ethernet (for example, `38 ms` on Ethernet vs. `149 ms` on Wi-Fi), `omarchy-multinet` automatically excludes the high-RTT link from weighted ECMP when the latency gap exceeds `4x` and `80 ms`, or you can use `link1` mode (or pin the wired interface) when you want non-pinned TCP flows to avoid high-latency Wi-Fi completely.
