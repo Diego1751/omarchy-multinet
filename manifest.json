@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "diego1751.multinet",
   "name": "Multi-Network",
-  "version": "1.0.0",
+  "version": "1.0.3",
   "author": "diego1751",
   "license": "MIT",
   "description": "Live dual/multi-ISP status monitor and automatic ECMP + nftables low-latency routing controller for Ethernet and Wi-Fi.",
